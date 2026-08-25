@@ -1,0 +1,8 @@
+.git
+**/node_modules
+frontend/dist
+panel/data
+agent/dist*
+**/*.db
+**/*.db-shm
+**/*.db-wal

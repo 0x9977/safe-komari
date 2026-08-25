@@ -1,0 +1,11 @@
+# root .gitignore is the single source of ignore rules in this monorepo
+**/node_modules/
+frontend/dist/
+panel/data/
+agent/dist*/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+# the panel embed dir only carries a placeholder; real dist is built into the image
+panel/web/public/defaultTheme/dist/*
+!panel/web/public/defaultTheme/dist/index.html

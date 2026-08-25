@@ -1,0 +1,345 @@
+package migrations
+
+import (
+	"encoding/json"
+	"fmt"
+	logger "github.com/komari-monitor/komari/utils/log"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/komari-monitor/komari/database/models"
+	appconfig "github.com/komari-monitor/komari/internal/config"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type legacyConfig struct {
+	ID                         uint      `json:"id,omitempty"`
+	Sitename                   string    `json:"sitename"`
+	Description                string    `json:"description"`
+	Theme                      string    `json:"theme"`
+	PrivateSite                bool      `json:"private_site"`
+	ApiKey                     string    `json:"api_key"`
+	AutoDiscoveryKey           string    `json:"auto_discovery_key"`
+	ScriptDomain               string    `json:"script_domain"`
+	SendIpAddrToGuest          bool      `json:"send_ip_addr_to_guest"`
+	EulaAccepted               bool      `json:"eula_accepted"`
+	BaseScriptsURLKey          string    `json:"base_scripts_url"`
+	GeoIpEnabled               bool      `json:"geo_ip_enabled"`
+	GeoIpProvider              string    `json:"geo_ip_provider"`
+	OAuthEnabled               bool      `json:"o_auth_enabled"`
+	OAuthProvider              string    `json:"o_auth_provider"`
+	DisablePasswordLogin       bool      `json:"disable_password_login"`
+	CustomHead                 string    `json:"custom_head"`
+	CustomBody                 string    `json:"custom_body"`
+	NotificationEnabled        bool      `json:"notification_enabled"`
+	NotificationMethod         string    `json:"notification_method"`
+	NotificationTemplate       string    `json:"notification_template"`
+	ExpireNotificationEnabled  bool      `json:"expire_notification_enabled"`
+	ExpireNotificationLeadDays int       `json:"expire_notification_lead_days"`
+	LoginNotification          bool      `json:"login_notification"`
+	TrafficLimitPercentage     float64   `json:"traffic_limit_percentage"`
+	UpdatedAt                  time.Time `json:"updated_at"`
+}
+
+func (legacyConfig) TableName() string {
+	return "configs"
+}
+
+type legacyPingTask struct {
+	Id      uint   `gorm:"column:id"`
+	Clients string `gorm:"column:clients"`
+}
+
+type Context struct {
+	DB *gorm.DB
+}
+
+// Run executes one-shot startup migrations before current runtime paths are used.
+func Run(ctx Context) error {
+	db := ctx.DB
+	if db == nil {
+		return fmt.Errorf("migration database is nil")
+	}
+
+	legacyConfigTable := hasLegacyConfigTable(db)
+	if err := migrateLegacyTimestampColumns(db); err != nil {
+		return err
+	}
+
+	// OIDC provider 与消息发送器的表模型已随对应子系统移除，
+	// 旧库中的遗留列在 migrateLegacyConfigToItems 阶段随旧 configs 表一并丢弃。
+	if err := migrateLegacyClientInfo(db); err != nil {
+		return err
+	}
+	if err := migrateLegacyLoadNotification(db); err != nil {
+		return err
+	}
+	if err := migrateLegacyPingAllClientsExpansion(db); err != nil {
+		return err
+	}
+	if legacyConfigTable {
+		if err := migrateLegacyConfigToItems(db); err != nil {
+			return err
+		}
+	}
+	if err := migrateDeprecatedMetricRetentionConfig(db); err != nil {
+		return err
+	}
+	if err := migrateRemovedCompatibilityConfig(db); err != nil {
+		return err
+	}
+	if err := markTimestampMigrationDone(db); err != nil {
+		return fmt.Errorf("mark UTC timestamp migration done: %w", err)
+	}
+
+	return nil
+}
+
+func migrateDeprecatedMetricRetentionConfig(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&appconfig.ConfigItem{}) {
+		return nil
+	}
+	return db.Delete(&appconfig.ConfigItem{}, "key = ?", "metric_retention_days").Error
+}
+
+func migrateRemovedCompatibilityConfig(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&appconfig.ConfigItem{}) {
+		return nil
+	}
+	// 已移除功能（API Key、自动发现、皮肤、OAuth、通知、插件市场等）的
+	// 死配置键统一清理，避免旧库升级后残留。
+	return db.Delete(&appconfig.ConfigItem{}, "key IN ?", []string{
+		"nezha_compat_enabled",
+		"nezha_compat_listen",
+		"low_resource_mode",
+		"api_key",
+		"auto_discovery_key",
+		"theme",
+		"custom_head",
+		"custom_body",
+		"o_auth_enabled",
+		"o_auth_provider",
+		"notification_enabled",
+		"notification_method",
+		"notification_template",
+		"expire_notification_enabled",
+		"expire_notification_lead_days",
+		"login_notification",
+		"traffic_limit_percentage",
+		"visitor_audit_enabled",
+		"xtermjs_settings",
+		"theme_market_sources",
+		"plugin_market_sources",
+	}).Error
+}
+
+func hasLegacyConfigTable(db *gorm.DB) bool {
+	if !db.Migrator().HasTable("configs") {
+		return false
+	}
+	return hasTableColumn(db, "configs", "id") ||
+		hasTableColumn(db, "configs", "sitename")
+}
+
+func hasTableColumn(db *gorm.DB, tableName, columnName string) bool {
+	columns, err := db.Migrator().ColumnTypes(tableName)
+	if err != nil {
+		return false
+	}
+	for _, column := range columns {
+		if strings.EqualFold(column.Name(), columnName) {
+			return true
+		}
+	}
+	return false
+}
+
+func migrateLegacyLoadNotification(db *gorm.DB) error {
+	if db.Migrator().HasColumn(&models.LoadNotification{}, "client") {
+		logger.InfoArgs("migration", "[>0.1.4] Rebuilding LoadNotification table....")
+		return db.Migrator().DropTable(&models.LoadNotification{})
+	}
+	return nil
+}
+
+func migrateLegacyConfigToItems(db *gorm.DB) error {
+	logger.InfoArgs("migration", "[>1.1.4] Moving legacy config data...")
+
+	var oldData legacyConfig
+	if err := db.Order("id desc").First(&oldData).Error; err != nil {
+		if err := db.Migrator().DropTable("configs"); err != nil {
+			return err
+		}
+		return db.AutoMigrate(&appconfig.ConfigItem{})
+	}
+
+	newRows, err := legacyConfigRows(oldData)
+	if err != nil {
+		return err
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Migrator().DropTable("configs"); err != nil {
+			return err
+		}
+		if err := tx.AutoMigrate(&appconfig.ConfigItem{}); err != nil {
+			return err
+		}
+		if len(newRows) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"value"}),
+		}).Create(&newRows).Error
+	})
+}
+
+func legacyConfigRows(oldData legacyConfig) ([]appconfig.ConfigItem, error) {
+	val := reflect.ValueOf(oldData)
+	typ := reflect.TypeOf(oldData)
+	newRows := make([]appconfig.ConfigItem, 0, val.NumField())
+
+	for i := 0; i < val.NumField(); i++ {
+		field := typ.Field(i)
+		tag := field.Tag.Get("json")
+		key := strings.Split(tag, ",")[0]
+		if key == "" || key == "-" || key == "id" {
+			continue
+		}
+
+		jsonBytes, err := json.Marshal(val.Field(i).Interface())
+		if err != nil {
+			return nil, fmt.Errorf("marshal legacy config %s: %w", key, err)
+		}
+		newRows = append(newRows, appconfig.ConfigItem{
+			Key:   key,
+			Value: string(jsonBytes),
+		})
+	}
+
+	return newRows, nil
+}
+
+func migrateLegacyClientInfo(db *gorm.DB) error {
+	if !db.Migrator().HasTable("client_infos") {
+		return nil
+	}
+
+	logger.InfoArgs("migration", "[>0.0.5] Legacy ClientInfo table detected, starting data migration...")
+	if err := db.AutoMigrate(&models.Client{}); err != nil {
+		return err
+	}
+
+	var clientInfos []ClientInfo
+	if err := db.Find(&clientInfos).Error; err != nil {
+		return fmt.Errorf("read legacy ClientInfo table: %w", err)
+	}
+
+	for _, info := range clientInfos {
+		var client models.Client
+		if err := db.Where("uuid = ?", info.UUID).First(&client).Error; err != nil {
+			logger.Errorf("migration", "Could not find Client record with UUID %s: %v", info.UUID, err)
+			continue
+		}
+
+		client.Name = info.Name
+		client.CpuName = info.CpuName
+		client.Virtualization = info.Virtualization
+		client.Arch = info.Arch
+		client.CpuCores = info.CpuCores
+		client.OS = info.OS
+		client.GpuName = info.GpuName
+		client.IPv4 = info.IPv4
+		client.IPv6 = info.IPv6
+		client.Region = info.Region
+		client.Remark = info.Remark
+		client.PublicRemark = info.PublicRemark
+		client.MemTotal = info.MemTotal
+		client.SwapTotal = info.SwapTotal
+		client.DiskTotal = info.DiskTotal
+		client.Version = info.Version
+		client.Weight = info.Weight
+		client.Price = info.Price
+		client.BillingCycle = info.BillingCycle
+		client.ExpiredAt = info.ExpiredAt
+		if err := db.Save(&client).Error; err != nil {
+			return fmt.Errorf("update Client record %s: %w", info.UUID, err)
+		}
+	}
+
+	if err := db.Migrator().RenameTable("client_infos", "client_infos_backup"); err != nil {
+		return fmt.Errorf("backup legacy ClientInfo table: %w", err)
+	}
+	logger.InfoArgs("migration", "Data migration completed, old table has been backed up as client_infos_backup")
+	return nil
+}
+
+func migrateLegacyPingAllClientsExpansion(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&models.PingTask{}) || !db.Migrator().HasTable(&models.Client{}) {
+		return nil
+	}
+	if !hasTableColumn(db, "ping_tasks", "all_clients") {
+		return nil
+	}
+	if !hasTableColumn(db, "ping_tasks", "clients") {
+		if err := db.Exec("ALTER TABLE ping_tasks ADD COLUMN clients text").Error; err != nil {
+			return fmt.Errorf("add clients column for legacy ping task expansion: %w", err)
+		}
+	}
+	if err := db.Table("ping_tasks").
+		Where("clients IS NULL OR clients = '' OR clients = '[]' OR clients = 'null'").
+		Update("clients", models.StringArray{}).Error; err != nil {
+		return fmt.Errorf("normalize legacy ping task clients: %w", err)
+	}
+
+	var pingTasks []legacyPingTask
+	if err := db.Table("ping_tasks").Select("id, clients").Where("all_clients = ?", true).Scan(&pingTasks).Error; err != nil {
+		return fmt.Errorf("find legacy all_clients ping tasks: %w", err)
+	}
+	if len(pingTasks) == 0 {
+		return nil
+	}
+
+	var clients []models.Client
+	if err := db.Select("uuid").Find(&clients).Error; err != nil {
+		return fmt.Errorf("find clients for legacy ping task expansion: %w", err)
+	}
+	if len(clients) == 0 {
+		return nil
+	}
+
+	allUUIDs := make(models.StringArray, 0, len(clients))
+	for _, client := range clients {
+		if client.UUID != "" {
+			allUUIDs = append(allUUIDs, client.UUID)
+		}
+	}
+	if len(allUUIDs) == 0 {
+		return nil
+	}
+
+	for _, task := range pingTasks {
+		if !isLegacyPingClientsEmpty(task.Clients) {
+			continue
+		}
+		if err := db.Table("ping_tasks").Where("id = ?", task.Id).Update("clients", allUUIDs).Error; err != nil {
+			return fmt.Errorf("expand legacy all_clients ping task %d: %w", task.Id, err)
+		}
+	}
+	return nil
+}
+
+func isLegacyPingClientsEmpty(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return true
+	}
+	var clients []string
+	if err := json.Unmarshal([]byte(raw), &clients); err != nil {
+		return false
+	}
+	return len(clients) == 0
+}

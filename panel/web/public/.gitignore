@@ -1,0 +1,5 @@
+# The embedded default frontend (defaultTheme/) is committed so any clone
+# can `docker build` a reproducible image without a prior frontend build.
+# Refresh it with a new dist + komari-theme.json + preview.png overlay from
+# the safe-komari-web repository (same layout the CI build-frontend action
+# produces); do not edit these artifacts in place.

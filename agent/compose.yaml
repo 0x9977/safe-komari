@@ -1,0 +1,37 @@
+# safe-komari-agent — NAS Docker 部署
+# 用法：导入 NAS 容器管理（或 docker compose up -d），只需改 AGENT_TOKEN。
+# 原理：alpine 容器启动时从 GitHub Release 下载二进制，强制 sha256 校验通过后才运行；
+#       校验失败容器直接退出，由 unless-stopped 拉起重试——绝不会运行来路不明的二进制。
+services:
+  safe-komari-agent:
+    image: alpine:3.21
+    container_name: safe-komari-agent
+    restart: unless-stopped
+    environment:
+      AGENT_ENDPOINT: "https://your-panel-domain.example"   # 面板地址（默认已填好）
+      AGENT_TOKEN: "改成面板分配给该节点的token"    # ← 必改
+      SAFE_SHA256: "6782adf629b6b410ea41add7317de3c650408b3a92aaafed135fac0b483b0d53"
+      # GH_PROXY: "https://ghfast.top"            # NAS 拉不动 github.com 时取消注释
+      # AGENT_EXTRA_ARGS: "-c 1"                  # 额外 CLI 参数，一般不用动
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        apk add --no-cache curl ca-certificates >/dev/null
+        url="https://github.com/0x9977/safe-komari/releases/download/v0.2.0/safe-komari-agent-linux-amd64"
+        if [ -n "$${GH_PROXY:-}" ]; then url="$${GH_PROXY%/}/$${url}"; fi
+        echo "[safe-agent] downloading: $$url"
+        curl -fsSL --retry 5 --retry-delay 3 -o /tmp/safe-agent "$$url"
+        echo "$${SAFE_SHA256}  /tmp/safe-agent" | sha256sum -c -
+        chmod +x /tmp/safe-agent
+        echo "[safe-agent] sha256 ok, starting"
+        exec /tmp/safe-agent $${AGENT_EXTRA_ARGS:-}
+
+# —— 想监控 NAS 宿主机本身（而不是容器视图）时，给上面的 service 追加这三段 ——
+#     network_mode: host
+#     volumes:
+#       - /proc:/host/proc:ro
+#       - /sys:/host/sys:ro
+#     并把 environment 里加上：
+#       AGENT_EXTRA_ARGS: "--host-proc /host/proc"

@@ -56,4 +56,4 @@ wget -qO- https://raw.githubusercontent.com/0x9977/safe-komari/main/agent/instal
 ## 致谢与许可
 
 - 上游项目:[komari-monitor/komari](https://github.com/komari-monitor/komari) 与 [komari-monitor/komari-web](https://github.com/komari-monitor/komari-web),MIT 协议(见 panel/LICENSE)
-- 本项目同样以 MIT 发布,附带的上游 NOTICE 见 panel/NOTICE
+- 0x9977 有权授权的原创改动采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。上游代码及第三方组件保留各自许可，见 [panel/LICENSE](panel/LICENSE)、[agent/LICENSE](agent/LICENSE) 和 [panel/NOTICE](panel/NOTICE)。
